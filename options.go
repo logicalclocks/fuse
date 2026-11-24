@@ -175,6 +175,23 @@ func ExplicitInvalidateData() MountOption {
 	}
 }
 
+// ReaddirPlus makes the kernel read directories with READDIRPLUS,
+// which carries each entry's attributes with its name, so a stat after
+// a readdir needs no LOOKUP. The kernel chooses per read
+// (FUSE_READDIRPLUS_AUTO): READDIRPLUS for the first read of a
+// directory, and for a later one only when an entry was looked up or
+// stat'ed since, as ls -l does; a program that reads names only gets
+// the entries after its first read without attributes. It takes effect
+// only on kernels that offer it (protocol 7.21, Linux 3.9). The fs
+// package answers it through fs.HandleReadDirPlusAller, and lists names
+// without attributes for directory handles that do not implement it.
+func ReaddirPlus() MountOption {
+	return func(conf *mountConfig) error {
+		conf.initFlags |= InitDoReaddirplus | InitReaddirplusAuto
+		return nil
+	}
+}
+
 // AllowNonEmptyMount allows the mounting over a non-empty directory.
 //
 // The files in it will be shadowed by the freshly created mount. By
