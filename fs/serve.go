@@ -211,6 +211,22 @@ type NodeForgetter interface {
 	Forget()
 }
 
+// NodeRegistrar lets a node follow whether the kernel holds a reference
+// to it. Both methods are called with the server's node table locked, so
+// what the node records can never disagree with that table. They must
+// not block and must not call back into the Server.
+type NodeRegistrar interface {
+	// Register is called before the kernel is given its first reference
+	// to the node. Returning false refuses the node: a Lookup is then
+	// run again and must return a different node, and any other request
+	// fails with ESTALE.
+	Register() bool
+
+	// Unregister is called when the kernel has dropped its last
+	// reference. A later Register on the same node starts a new one.
+	Unregister()
+}
+
 type NodeRenamer interface {
 	Rename(ctx context.Context, req *fuse.RenameRequest, newDir Node) error
 }
@@ -502,6 +518,11 @@ func (s *Server) Serve(fs FS) error {
 	}
 	// Recognize the root node if it's ever returned from Lookup,
 	// passed to Invalidate, etc.
+	s.meta.Lock()
+	if r, ok := root.(NodeRegistrar); ok && !r.Register() {
+		s.meta.Unlock()
+		return errors.New("root node refused the kernel's reference")
+	}
 	s.nodeRef[root] = 1
 	s.node = append(s.node, nil, &serveNode{
 		inode:      1,
@@ -510,6 +531,7 @@ func (s *Server) Serve(fs FS) error {
 		refs:       1,
 	})
 	s.handle = append(s.handle, nil)
+	s.meta.Unlock()
 
 	for {
 		req, err := s.conn.ReadRequest()
@@ -571,14 +593,20 @@ type serveHandle struct {
 	readData []byte
 }
 
-func (c *Server) saveNode(inode uint64, node Node) (id fuse.NodeID, gen uint64) {
+// saveNode returns ok false, and records nothing, when node is a
+// NodeRegistrar that refused the reference.
+func (c *Server) saveNode(inode uint64, node Node) (id fuse.NodeID, gen uint64, ok bool) {
 	c.meta.Lock()
 	defer c.meta.Unlock()
 
 	if id, ok := c.nodeRef[node]; ok {
 		sn := c.node[id]
 		sn.refs++
-		return id, sn.generation
+		return id, sn.generation, true
+	}
+
+	if r, ok := node.(NodeRegistrar); ok && !r.Register() {
+		return 0, 0, false
 	}
 
 	sn := &serveNode{inode: inode, node: node, refs: 1}
@@ -593,7 +621,7 @@ func (c *Server) saveNode(inode uint64, node Node) (id fuse.NodeID, gen uint64) 
 	}
 	sn.generation = c.nodeGen
 	c.nodeRef[node] = id
-	return id, sn.generation
+	return id, sn.generation, true
 }
 
 func (c *Server) saveHandle(handle Handle) (id fuse.HandleID) {
@@ -651,6 +679,9 @@ func (c *Server) dropNode(id fuse.NodeID, n uint64) (node Node, forget bool) {
 		c.node[id] = nil
 		delete(c.nodeRef, snode.node)
 		c.freeNode = append(c.freeNode, id)
+		if r, ok := snode.node.(NodeRegistrar); ok {
+			r.Unregister()
+		}
 		return snode.node, true
 	}
 	return nil, false
@@ -1200,22 +1231,36 @@ func (c *Server) handleRequest(ctx context.Context, node Node, snode *serveNode,
 		return nil
 
 	case *fuse.LookupRequest:
-		var n2 Node
-		var err error
-		s := &fuse.LookupResponse{}
-		initLookupResponse(s)
-		if n, ok := node.(NodeStringLookuper); ok {
-			n2, err = n.Lookup(ctx, r.Name)
-		} else if n, ok := node.(NodeRequestLookuper); ok {
-			n2, err = n.Lookup(ctx, r, s)
-		} else {
-			return syscall.ENOENT
-		}
-		if err != nil {
-			return err
-		}
-		if err := c.saveLookup(ctx, s, snode, r.Name, n2); err != nil {
-			return err
+		var s *fuse.LookupResponse
+		for attempt := 1; ; attempt++ {
+			// An interrupted request must not keep looking up.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var n2 Node
+			var err error
+			s = &fuse.LookupResponse{}
+			initLookupResponse(s)
+			if n, ok := node.(NodeStringLookuper); ok {
+				n2, err = n.Lookup(ctx, r.Name)
+			} else if n, ok := node.(NodeRequestLookuper); ok {
+				n2, err = n.Lookup(ctx, r, s)
+			} else {
+				return syscall.ENOENT
+			}
+			if err != nil {
+				return err
+			}
+			err = c.saveLookup(ctx, s, snode, r.Name, n2)
+			if err == nil {
+				break
+			}
+			// A forget retired n2 after Lookup chose it. The node it
+			// returns now is one the forget has not seen. A file system
+			// that keeps returning a retired node gets ESTALE.
+			if _, retired := err.(nodeRetiredError); !retired || attempt == maxLookupAttempts {
+				return err
+			}
 		}
 		done(s)
 		r.Respond(s)
@@ -1269,6 +1314,10 @@ func (c *Server) handleRequest(ctx context.Context, node Node, snode *serveNode,
 			return err
 		}
 		if err := c.saveLookup(ctx, &s.LookupResponse, snode, r.Name, n2); err != nil {
+			// The kernel never learns of h2, so no RELEASE will come for it.
+			if h, ok := h2.(HandleReleaser); ok {
+				h.Release(ctx, &fuse.ReleaseRequest{Header: fuse.Header{Uid: r.Uid, Gid: r.Gid, Pid: r.Pid}, Flags: r.Flags})
+			}
 			return err
 		}
 		s.Handle = c.saveHandle(h2)
@@ -1752,8 +1801,30 @@ func (c *Server) saveLookup(ctx context.Context, s *fuse.LookupResponse, snode *
 		s.Attr.Inode = c.dynamicInode(snode.inode, elem)
 	}
 
-	s.Node, s.Generation = c.saveNode(s.Attr.Inode, n2)
+	var ok bool
+	s.Node, s.Generation, ok = c.saveNode(s.Attr.Inode, n2)
+	if !ok {
+		return nodeRetiredError{}
+	}
 	return nil
+}
+
+// maxLookupAttempts is how often a Lookup is run for one request when the
+// node it returns refuses the kernel's reference.
+const maxLookupAttempts = 4
+
+// nodeRetiredError is what saveLookup returns for a node whose
+// NodeRegistrar refused the kernel's reference.
+type nodeRetiredError struct{}
+
+var _ fuse.ErrorNumber = nodeRetiredError{}
+
+func (nodeRetiredError) Error() string {
+	return "node was retired before the kernel received it"
+}
+
+func (nodeRetiredError) Errno() fuse.Errno {
+	return fuse.Errno(syscall.ESTALE)
 }
 
 type invalidateNodeDetail struct {
